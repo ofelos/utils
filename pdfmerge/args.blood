@@ -1,0 +1,66 @@
+namespace pdfmerge
+
+pub const USAGE: str = "Fügt PDF-Dateien verlustfrei zu einer möglichst kleinen Datei zusammen.
+
+Aufruf: pdfmerge -o AUSGABE.pdf [Optionen] EINGABE.pdf...
+
+  -o, --output DATEI  Zieldatei, wird erst nach vollständigem Erfolg ersetzt
+      --pdf14         Aufbau nach PDF 1.4 ohne Objektströme, etwas größer
+  -q, --quiet         keine Zusammenfassung, nur Warnungen und Fehler
+  -h, --help          diese Hilfe
+      --version       Versionsnummer
+
+Als EINGABE steht - für die Standardeingabe: je Datei eine Zeile mit der Länge in
+Bytes, dann der Inhalt, zum Schluss eine Zeile 0.
+
+Exitcodes: 0 fertig, 1 Eingabe oder Ausgabe fehlerhaft, 2 falscher Aufruf
+"
+
+/// Eingabe, die für die Standardeingabe steht.
+pub const STDIN: str = "-"
+
+@derive(Eq, Show)
+pub enum Command {
+    Help,
+    Version,
+    Merge { output: str, inputs: Vec<str>, classic: bool, quiet: bool },
+}
+
+@derive(Eq, Show)
+pub struct BadUsage {
+    pub message: str,
+}
+
+pub fn parse_args(args: [str]) -> Command fails { BadUsage } {
+    let output: Option<str> = .None
+    let inputs: Vec<str> = []
+    let classic = false
+    let quiet = false
+    let only_files = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if only_files || arg == STDIN || !arg.starts_with("-") {
+            inputs.push(arg.clone())
+            continue
+        }
+        match arg {
+            "--" => only_files = true,
+            "-h" | "--help" => return .Help,
+            "--version" => return .Version,
+            "-q" | "--quiet" => quiet = true,
+            "--pdf14" => classic = true,
+            "-o" | "--output" => {
+                if i == args.len() { fail BadUsage { message: "$arg braucht einen Dateinamen" } }
+                if output.is_some() { fail BadUsage { message: "Zieldatei mehrfach angegeben" } }
+                output = .Some(args[i].clone())
+                i += 1
+            },
+            _ => fail BadUsage { message: "unbekannte Option $arg" },
+        }
+    }
+    let .Some(target) = output else { fail BadUsage { message: "Zieldatei fehlt (-o AUSGABE.pdf)" } }
+    if inputs.is_empty() { fail BadUsage { message: "keine Eingabedateien angegeben" } }
+    .Merge { output: target, inputs, classic, quiet }
+}

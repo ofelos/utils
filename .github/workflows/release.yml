@@ -1,0 +1,42 @@
+name: Release
+
+# Ein Tag wie pdfmerge-v0.1.0 veröffentlicht das Werkzeug aus dem Ordner pdfmerge.
+on:
+  push:
+    tags: ['*-v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Werkzeug und Version aus dem Tag lesen
+        run: |
+          tool="${GITHUB_REF_NAME%-v*}"
+          test -f "$tool/Dockerfile" || { echo "::error::Kein Werkzeug im Ordner $tool"; exit 1; }
+          echo "TOOL=$tool" >> "$GITHUB_ENV"
+          echo "VERSION=${GITHUB_REF_NAME##*-v}" >> "$GITHUB_ENV"
+
+      - name: Bauen und testen
+        run: docker build --platform linux/amd64 --output dist "$TOOL"
+
+      - name: Version prüfen und Prüfsummen bilden
+        run: |
+          reported="$(docker run --rm --platform linux/amd64 -v "$PWD/dist:/dist:ro" debian:bookworm-slim "/dist/$TOOL" --version)"
+          test "$reported" = "$TOOL $VERSION" || { echo "::error::Der Tag nennt $TOOL $VERSION, das Programm meldet $reported"; exit 1; }
+          cd dist
+          mv "$TOOL" "$TOOL-linux-amd64"
+          sha256sum * | tee ../SHA256SUMS
+          mv ../SHA256SUMS .
+
+      - name: Release anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'Gebaut für `linux/amd64`, läuft ab Debian 12 (glibc 2.36).\n\n```\n%s\n```\n' "$(cat dist/SHA256SUMS)" > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$TOOL $VERSION" --notes-file notes.md

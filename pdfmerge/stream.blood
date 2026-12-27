@@ -1,0 +1,54 @@
+/// Dateien über die Standardeingabe, damit sie nicht erst auf der Platte liegen müssen.
+///
+/// Je Datei kommt eine Zeile mit der Länge in Bytes und danach der Inhalt. Eine Zeile `0`
+/// schließt ab. Fehlt sie, ist die Übertragung abgerissen: Ohne sie sähe ein Abbruch
+/// zwischen zwei Dateien wie ein ordentliches Ende aus, und Dateien fehlten unbemerkt.
+/// Aus demselben Grund darf nach ihr nichts mehr kommen: Eine leere Datei mitten in der
+/// Übertragung sieht genauso aus wie der Abschluss.
+namespace pdfmerge
+
+pub struct BadStream {
+    pub message: str,
+}
+
+priv const MAX_FILE: u64 = 536_870_912
+priv const MAX_DIGITS: u64 = 9
+
+/// Liest die nächste Datei nach `into`. `false` heißt: Der Absender hat abgeschlossen.
+pub fn read_framed(mut into: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { BadStream } {
+    let size = read_length()?
+    into.clear()
+    if size == 0 {
+        require_end()?
+        return false
+    }
+    into.reserve(size)
+    while into.len() < size { read_some(mut into, size - into.len())? }
+    true
+}
+
+priv fn require_end() needs { std.sys.Stdio } fails { BadStream } {
+    let rest = std.bytes.Bytes.new()
+    let got = try { std.sys.Stdio.read_in_max(mut rest, 1)? } catch { e => fail BadStream { message: "$e" } }
+    if got != 0 { fail BadStream { message: "Nach der Abschlusszeile 0 folgen weitere Daten, vermutlich war eine Datei leer" } }
+}
+
+priv fn read_length() -> u64 needs { std.sys.Stdio } fails { BadStream } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        read_some(mut line, 1)?
+        let last = line.byte(line.len() - 1)
+        if last == '\n' { break }
+        if last < '0' || last > '9' || line.len() > MAX_DIGITS { fail BadStream { message: "Längenangabe in der Standardeingabe ist ungültig" } }
+    }
+    if line.len() == 1 { fail BadStream { message: "Längenangabe in der Standardeingabe ist leer" } }
+    let size: u64 = 0
+    for digit in line.view_of()[0..line.len() - 1] { size = size * 10 + (digit - '0').to_u64() }
+    if size > MAX_FILE { fail BadStream { message: "Datei in der Standardeingabe ist größer als 512 MiB" } }
+    size
+}
+
+priv fn read_some(mut into: std.bytes.Bytes, most: u64) needs { std.sys.Stdio } fails { BadStream } {
+    let got = try { std.sys.Stdio.read_in_max(mut into, most)? } catch { e => fail BadStream { message: "$e" } }
+    if got == 0 { fail BadStream { message: "Standardeingabe endet ohne Abschlusszeile 0, die Übertragung ist unvollständig" } }
+}

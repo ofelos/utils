@@ -1,0 +1,676 @@
+/// Fügt PDFs zusammen und legt jeden Inhalt genau einmal ab.
+///
+/// Objekte werden von den Blättern her geschrieben: Erst die Kinder, dann das Objekt
+/// selbst mit den neuen Nummern der Kinder. Gleicher Inhalt ergibt so immer gleiche
+/// Bytes, und der Blake3-Wert dieser Bytes entscheidet, ob das Objekt schon im Ergebnis
+/// steht. Bilder, Schriften und ganze Formulare aus Hunderten ähnlicher Dateien fallen
+/// dadurch auf eine Kopie zusammen, ohne dass ein Inhalt neu gerendert wird.
+///
+/// Der Merger rechnet nur. `drain` gibt die fertigen Bytes heraus, sodass nie mehr als
+/// eine Eingabedatei und der noch nicht geschriebene Rest im Speicher liegen.
+namespace pdfmerge
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// Klassische Querverweistabelle statt Objektströmen, für Werkzeuge, die nur PDF 1.4 lesen.
+    pub classic: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub files: u64 = 0,
+    pub pages: u64 = 0,
+    pub bytes_in: u64 = 0,
+    pub bytes_out: u64 = 0,
+    /// Streams, auf die die Eingaben verweisen, und wie viele davon wirklich im Ergebnis stehen.
+    pub streams_seen: u64 = 0,
+    pub streams_kept: u64 = 0,
+}
+
+pub struct Merger {
+    priv options: Options,
+    priv out: std.bytes.Bytes,
+    /// Bytes, die `drain` schon herausgegeben hat.
+    priv drained: u64,
+    /// Ablageort je Objektnummer, Nummer 0 ist der freie Kopf der Tabelle.
+    priv places: Vec<Place>,
+    /// Inhalt (Blake3) zu Objektnummer.
+    priv known: Map<ContentKey, u32>,
+    priv nodes: Vec<PageNode>,
+    priv pending: Pending,
+    priv digest: std.hash.Blake3,
+    /// Ein Inhalt braucht mehr als PDF 1.4.
+    priv modern: bool,
+    priv warnings: Vec<str>,
+    priv stats: Stats,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Place {
+    Unset,
+    At(u64),
+    InStream { stream: u32, index: u32 },
+}
+
+/// Blake3-Wert eines Inhalts als Schlüssel einer `Map`.
+@derive(Copy, Eq, Hash)
+priv struct ContentKey {
+    priv words: (u64, u64, u64, u64),
+}
+
+/// Knoten des Seitenbaums mit höchstens `NODE_PAGES` Seiten.
+priv struct PageNode {
+    priv num: u32,
+    priv kids: Vec<u32>,
+}
+
+/// Kleine Objekte, die auf den nächsten Objektstrom warten.
+priv struct Pending {
+    priv nums: Vec<u32>,
+    priv index: std.bytes.Bytes,
+    priv body: std.bytes.Bytes,
+}
+
+/// Stand eines Quellobjekts innerhalb einer Eingabedatei.
+@derive(Copy, Eq, Show)
+priv enum Slot {
+    /// In Arbeit. Die Nummer ist 0, solange kein Kreis auf das Objekt zurückverweist.
+    Open(u32),
+    /// Fertig. Die Nummer 0 heißt: gehört nicht ins Ergebnis.
+    Done(u32),
+}
+
+/// Eine geöffnete Eingabedatei.
+priv struct Source {
+    priv doc: pdf.Doc,
+    priv slots: Map<u32, Slot>,
+}
+
+priv const CATALOG: u32 = 1
+priv const PAGES: u32 = 2
+priv const NODE_PAGES: u64 = 64
+priv const STREAM_OBJECTS: u64 = 256
+priv const MAX_NESTING: u64 = 400
+priv const MAX_DECODED: u64 = 536_870_912
+
+/// Einträge der Seite, die der Merger selbst schreibt oder die auf Weggelassenes zeigen.
+priv const PAGE_SKIP: [str; 18] = [
+    "Type", "Parent", "MediaBox", "CropBox", "Resources", "Rotate", "StructParents", "Tabs", "B",
+    "Metadata", "PieceInfo", "LastModified", "Thumb", "ID", "Trans", "Dur", "PresSteps", "AA",
+]
+/// Einträge ohne Einfluss auf das Druckbild. Die Länge schreibt der Merger neu.
+priv const STREAM_SKIP: [str; 6] = ["Length", "Metadata", "PieceInfo", "LastModified", "StructParent", "StructParents"]
+priv const CODING: [str; 3] = ["Filter", "DecodeParms", "DL"]
+priv const NOTHING: [str; 0] = []
+/// Objekte der Dokumentstruktur, die der Merger durch eigene ersetzt oder weglässt.
+priv const STRUCTURE: [str; 5] = ["Pages", "Page", "Catalog", "StructTreeRoot", "StructElem"]
+
+pub fn Merger.new(options: Options) -> Merger {
+    let out = std.bytes.Bytes.new()
+    out.push_str(if options.classic { "%PDF-1.4\n" } else { "%PDF-1.7\n" })
+    out.push_bytes(b"%\xe2\xe3\xcf\xd3\n")
+    Merger {
+        options,
+        out,
+        drained: 0,
+        places: [.Unset, .Unset, .Unset],
+        known: Map.new(),
+        nodes: [],
+        pending: Pending { nums: [], index: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() },
+        digest: std.hash.Blake3.new(),
+        modern: false,
+        warnings: [],
+        stats: Stats {},
+    }
+}
+
+pub fn Merger.stats(m: Merger) -> Stats { m.stats }
+
+pub fn Merger.warnings(m: Merger) -> [str] from { m } { m.warnings.view_of() }
+
+/// Gibt die bisher fertigen Bytes heraus und leert den Puffer.
+pub fn Merger.drain(mut m: Merger) -> std.bytes.Bytes {
+    m.digest.update(m.out.view_of())
+    m.drained += m.out.len()
+    std.mem.replace(mut m.out, std.bytes.Bytes.new())
+}
+
+/// Hängt alle Seiten von `data` an.
+pub fn Merger.add(mut m: Merger, data: [u8]) fails { pdf.Error } {
+    let src = Source { doc: pdf.parse_doc(data)?, slots: Map.new() }
+    check_catalog(mut m, data, mut src)?
+    let pages = pdf.collect_pages_strict(data, mut src.doc)?
+    if pages.is_empty() { fail .InvalidPageTree { msg: "Datei ohne Seiten" } }
+    let nums: Vec<u32> = []
+    for p in pages {
+        let num = m.reserve()
+        nums.push(num)
+        src.slots.insert(p.obj_num, .Done(num))
+    }
+    for i in 0..pages.len() {
+        let parent = m.node_for(nums[i])
+        let body = std.bytes.Bytes.new()
+        put_page(mut m, data, mut src, pages[i], parent, mut body)?
+        m.write_object(nums[i], body)
+    }
+    m.stats.files += 1
+    m.stats.pages += pages.len()
+    m.stats.bytes_in += data.len()
+}
+
+/// Schreibt Seitenbaum, Katalog und Querverweise. Danach nur noch `drain` aufrufen.
+pub fn Merger.finish(mut m: Merger) fails { pdf.Error } {
+    let kids = std.bytes.Bytes.new()
+    for i in 0..m.nodes.len() {
+        let body = std.bytes.Bytes.new()
+        body.push_str("<</Type/Pages/Parent $PAGES 0 R/Count ${m.nodes[i].kids.len()}/Kids[")
+        put_refs(mut body, m.nodes[i].kids)
+        body.push_str("]>>")
+        let num = m.nodes[i].num
+        m.write_object(num, body)
+        put_num_ref(mut kids, num)
+    }
+    let root = std.bytes.Bytes.new()
+    root.push_str("<</Type/Pages/Count ${m.stats.pages}/Kids[")
+    root.push_bytes(kids)
+    root.push_str("]>>")
+    m.write_object(PAGES, root)
+    let catalog = if m.options.classic && m.modern { "<</Type/Catalog/Version/1.7/Pages $PAGES 0 R>>" } else { "<</Type/Catalog/Pages $PAGES 0 R>>" }
+    m.write_object(CATALOG, catalog)
+    let info = m.reserve()
+    m.write_object(info, "<</Producer(pdfmerge $VERSION)>>")
+    m.flush_pending()
+
+    let digest = m.digest
+    digest.update(m.out.view_of())
+    let id = digest.finish()
+    let trailer = std.bytes.Bytes.new()
+    trailer.push_str("/Root $CATALOG 0 R/Info $info 0 R/ID[")
+    for _ in 0u64..2 {
+        trailer.push_byte('<')
+        for b in id[0..16] { trailer.push_hex(b.to_u64(), 2, .Lower) }
+        trailer.push_byte('>')
+    }
+    trailer.push_str("]")
+    if m.options.classic { write_table(mut m, trailer)? } else { write_xref_stream(mut m, trailer) }
+    m.stats.bytes_out = m.drained + m.out.len()
+}
+
+/// Weist Dateien ab, deren Aussehen von Angaben im Katalog abhängt, die beim
+/// Zusammenfügen verloren gingen.
+priv fn check_catalog(mut m: Merger, data: [u8], mut src: Source) fails { pdf.Error } {
+    let .Some((root_num, _)) = src.doc.root_ref else { fail .InvalidTrailer }
+    let root = pdf.get_obj(data, mut src.doc, root_num)?
+    if entry(data, mut src, root, "OCProperties")? is .Some(layers) {
+        if entry(data, mut src, layers, "D")? is .Some(config) {
+            let hides = has_items(entry(data, mut src, config, "OFF")?, src) || has_items(entry(data, mut src, config, "AS")?, src)
+            let base_on = match entry(data, mut src, config, "BaseState")? {
+                .Some(state) => pdf.obj_is_name(data, src.doc.arena, src.doc.objstm_pool.view_of(), state, "ON"),
+                .None => true,
+            }
+            if hides || !base_on { fail .Unsupported { what: "ausgeblendete Ebenen (/OCProperties)" } }
+        }
+    }
+    if entry(data, mut src, root, "AcroForm")? is .Some(form) {
+        if entry(data, mut src, form, "NeedAppearances")? is .Some(flag) && pdf.arena_get(src.doc.arena, flag) is .Bool(true) {
+            m.warnings.push("Formularfelder ohne festes Aussehen, ihr Inhalt kann im Ergebnis fehlen")
+        }
+    }
+}
+
+priv fn has_items(id: Option<pdf.ObjId>, src: Source) -> bool {
+    let .Some(found) = id else { return false }
+    match pdf.arena_get(src.doc.arena, found) {
+        .Array { len, .. } => len > 0,
+        _ => false,
+    }
+}
+
+/// Aufgelöster Eintrag eines Dictionarys, `null` zählt als fehlend.
+priv fn entry(data: [u8], mut src: Source, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some(id) = pdf.dict_get(data, src.doc.arena, src.doc.objstm_pool.view_of(), dict, key) else { return .None }
+    let found = pdf.resolve_obj(data, mut src.doc, id)?
+    if pdf.arena_get(src.doc.arena, found) is .Null { .None } else { .Some(found) }
+}
+
+priv fn entry_u64(data: [u8], mut src: Source, dict: pdf.ObjId, key: str) -> Option<u64> fails { pdf.Error } {
+    let .Some(id) = entry(data, mut src, dict, key)? else { return .None }
+    match pdf.arena_get(src.doc.arena, id) {
+        .Int(v) if v > 0 => .Some(v.to_u64()),
+        _ => .None,
+    }
+}
+
+priv fn put_page(mut m: Merger, data: [u8], mut src: Source, p: pdf.PageInfo, parent: u32, mut out: std.bytes.Bytes) fails { pdf.Error } {
+    let .Some(media) = p.inh_mediabox else { fail .InvalidPageTree { msg: "Seite ohne /MediaBox" } }
+    out.push_str("<</Type/Page/Parent $parent 0 R/MediaBox")
+    put_value(mut m, data, mut src, media, mut out, 0)?
+    if p.inh_cropbox is .Some(crop) {
+        out.push_str("/CropBox")
+        put_value(mut m, data, mut src, crop, mut out, 0)?
+    }
+    if p.inh_rotate is .Some(angle) && angle != 0 { out.push_str("/Rotate $angle") }
+    out.push_str("/Resources")
+    match p.inh_resources {
+        .Some(res) => put_value(mut m, data, mut src, res, mut out, 0)?,
+        .None => out.push_str("<<>>"),
+    }
+    let page = pdf.get_obj(data, mut src.doc, p.obj_num)?
+    put_entries(mut m, data, mut src, page, PAGE_SKIP, NOTHING, mut out, 0)?
+    out.push_str(">>")
+}
+
+/// Schreibt die Einträge von `dict` nach Schlüssel sortiert, ohne die Klammern.
+/// Die feste Reihenfolge macht gleiche Dictionarys unabhängig von ihrer Herkunft gleich.
+priv fn put_entries(
+    mut m: Merger,
+    data: [u8],
+    mut src: Source,
+    dict: pdf.ObjId,
+    skip: [str],
+    skip_more: [str],
+    mut out: std.bytes.Bytes,
+    depth: u64,
+) fails { pdf.Error } {
+    let .Dict { start, len } = pdf.arena_get(src.doc.arena, dict) else {
+        fail .InvalidPageTree { msg: "Dictionary erwartet" }
+    }
+    let list: Vec<(Vec<u8>, pdf.ObjId)> = []
+    for i in 0..len.to_u64() {
+        let e = src.doc.arena.entries()[start.to_u64() + i]
+        let key = std.bytes.Bytes.new()
+        pdf.push_span(mut key, data, src.doc.arena.pool(), src.doc.objstm_pool.view_of(), e.key)
+        if !contains_name(skip, key) && !contains_name(skip_more, key) { list.push((key.into_vec(), e.val)) }
+    }
+    list.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    for i in 0..list.len() {
+        // Bei doppelten Schlüsseln gilt der erste, wie beim Lesen.
+        if i > 0 && std.bytes.eq(list[i].0, list[i - 1].0) { continue }
+        let before = out.len()
+        put_name(mut out, list[i].0)
+        let value_at = out.len()
+        put_value(mut m, data, mut src, list[i].1, mut out, depth + 1)?
+        let value = out.view_of()[value_at..]
+        if std.bytes.eq(value, " null") || std.bytes.eq(value, "null") { out.truncate(before) }
+    }
+}
+
+priv fn contains_name(names: [str], key: std.bytes.Bytes) -> bool {
+    for n in names {
+        if std.bytes.eq(n, key.view_of()) { return true }
+    }
+    false
+}
+
+priv fn put_value(mut m: Merger, data: [u8], mut src: Source, id: pdf.ObjId, mut out: std.bytes.Bytes, depth: u64) fails { pdf.Error } {
+    if depth > MAX_NESTING { fail .DepthLimitExceeded }
+    match pdf.arena_get(src.doc.arena, id) {
+        .Null => put_word(mut out, "null"),
+        .Bool(b) => put_word(mut out, if b { "true" } else { "false" }),
+        .Int(v) => put_word(mut out, "$v"),
+        .Real(sp) => {
+            separate(mut out)
+            pdf.push_span(mut out, data, src.doc.arena.pool(), src.doc.objstm_pool.view_of(), sp)
+        },
+        .Name(sp) => {
+            let name = std.bytes.Bytes.new()
+            pdf.push_span(mut name, data, src.doc.arena.pool(), src.doc.objstm_pool.view_of(), sp)
+            put_name(mut out, name)
+        },
+        .Str(sp) => {
+            let text = std.bytes.Bytes.new()
+            pdf.push_span(mut text, data, src.doc.arena.pool(), src.doc.objstm_pool.view_of(), sp)
+            put_string(mut out, text)
+        },
+        .Array { start, len } => {
+            out.push_byte('[')
+            for i in 0..len.to_u64() {
+                let item = src.doc.arena.items()[start.to_u64() + i]
+                put_value(mut m, data, mut src, item, mut out, depth + 1)?
+            }
+            out.push_byte(']')
+        },
+        .Dict { .. } => {
+            out.push_str("<<")
+            put_entries(mut m, data, mut src, id, NOTHING, NOTHING, mut out, depth)?
+            out.push_str(">>")
+        },
+        .Ref { num, .. } => {
+            let target = pdf.resolve_obj(data, mut src.doc, id)?
+            match pdf.arena_get(src.doc.arena, target) {
+                // Einfache Werte stehen direkt im Objekt, das spart ein eigenes.
+                .Null | .Bool(_) | .Int(_) | .Real(_) | .Name(_) => put_value(mut m, data, mut src, target, mut out, depth + 1)?,
+                _ => {
+                    let n = intern(mut m, data, mut src, num, target, depth + 1)?
+                    if n == 0 { put_word(mut out, "null") } else { put_num_ref(mut out, n) }
+                },
+            }
+        },
+        .Stream { .. } => fail .Syntax { at: 0, msg: "Stream außerhalb eines eigenen Objekts" },
+    }
+}
+
+/// Liefert die Nummer im Ergebnis für das Quellobjekt `num`, 0 für weggelassene Objekte.
+priv fn intern(mut m: Merger, data: [u8], mut src: Source, num: u32, target: pdf.ObjId, depth: u64) -> u32 fails { pdf.Error } {
+    match src.slots.get_cloned(num) {
+        .Some(.Done(n)) => return n,
+        .Some(.Open(n)) => {
+            if n != 0 { return n }
+            // Kreis: Das Objekt bekommt seine Nummer, bevor der Inhalt feststeht.
+            let early = m.reserve()
+            src.slots.insert(num, .Open(early))
+            return early
+        },
+        .None => {},
+    }
+    if is_structure(data, src, target) {
+        src.slots.insert(num, .Done(0))
+        return 0
+    }
+    src.slots.insert(num, .Open(0))
+    let done = if pdf.arena_get(src.doc.arena, target) is .Stream { .. } {
+        intern_stream(mut m, data, mut src, num, target, depth)?
+    } else {
+        let body = std.bytes.Bytes.new()
+        put_value(mut m, data, mut src, target, mut body, depth)?
+        let early = open_number(src, num)
+        if early != 0 {
+            m.write_object(early, body)
+            early
+        } else {
+            let key = content_key(std.hash.blake3(body))
+            match m.known.get_cloned(key) {
+                .Some(n) => n,
+                .None => {
+                    let n = m.reserve()
+                    m.known.insert(key, n)
+                    m.write_object(n, body)
+                    n
+                },
+            }
+        }
+    }
+    src.slots.insert(num, .Done(done))
+    done
+}
+
+priv fn open_number(src: Source, num: u32) -> u32 {
+    if src.slots.get_cloned(num) is .Some(.Open(n)) { n } else { 0 }
+}
+
+priv fn is_structure(data: [u8], src: Source, id: pdf.ObjId) -> bool {
+    let pool = src.doc.objstm_pool.view_of()
+    if !(pdf.arena_get(src.doc.arena, id) is .Dict { .. }) { return false }
+    let .Some(kind) = pdf.dict_get(data, src.doc.arena, pool, id, "Type") else { return false }
+    for name in STRUCTURE {
+        if pdf.obj_is_name(data, src.doc.arena, pool, kind, name) { return true }
+    }
+    false
+}
+
+priv fn intern_stream(mut m: Merger, data: [u8], mut src: Source, num: u32, id: pdf.ObjId, depth: u64) -> u32 fails { pdf.Error } {
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(src.doc.arena, id) else { return 0 }
+    if data_src != .Main { fail .InvalidStream { obj_num: num.to_u64() } }
+    let raw = data[data_start..data_start + data_len]
+    m.stats.streams_seen += 1
+
+    // Erste Stufe: dieselben gepackten Bytes. Das trifft fast immer und spart das Entpacken.
+    let as_is = std.bytes.Bytes.new()
+    put_entries(mut m, data, mut src, dict, STREAM_SKIP, NOTHING, mut as_is, depth)?
+    let raw_key = stream_key('S', as_is, raw)
+    if open_number(src, num) == 0 && m.known.get_cloned(raw_key) is .Some(n) { return n }
+    note_features(mut m, as_is)
+
+    let limit = MAX_DECODED
+    let decoded = match try pdf.decode_stream_with_dict(data, src.doc.arena, src.doc.objstm_pool.view_of(), dict, raw, limit) {
+        .Ok(plain) => plain,
+        // JPEG und andere Fachformate bleiben Byte für Byte, wie sie sind.
+        .Err(.Unsupported { .. }) => return keep_stream(mut m, src, num, raw_key, as_is, raw),
+        .Err(e) => {
+            m.warnings.push("Objekt $num: ${pdf.format_pdf_error(e)}, Stream unverändert übernommen")
+            return keep_stream(mut m, src, num, raw_key, as_is, raw)
+        },
+    }
+
+    // Zweite Stufe: derselbe Inhalt, nur anders gepackt.
+    let head = std.bytes.Bytes.new()
+    put_entries(mut m, data, mut src, dict, STREAM_SKIP, CODING, mut head, depth)?
+    let plain_key = stream_key('D', head, decoded)
+    if open_number(src, num) == 0 && m.known.get_cloned(plain_key) is .Some(n) {
+        m.known.insert(raw_key, n)
+        return n
+    }
+
+    let .Some(packed) = pack(decoded, raster_of(data, mut src, dict, decoded.len())?) else {
+        m.warnings.push("Objekt $num: Gegenprobe gescheitert, Stream unverändert übernommen")
+        return keep_stream(mut m, src, num, raw_key, as_is, raw)
+    }
+    let n = if raw.len() <= packed.data.len() {
+        keep_stream(mut m, src, num, raw_key, as_is, raw)
+    } else {
+        if packed.raster is .Some(r) {
+            head.push_str("/DecodeParms<</Predictor 15/Colors ${r.colors}/BitsPerComponent ${r.bits}/Columns ${r.columns}>>")
+        }
+        head.push_str("/Filter/FlateDecode")
+        keep_stream(mut m, src, num, raw_key, head, packed.data)
+    }
+    if open_number(src, num) == 0 { m.known.insert(plain_key, n) }
+    n
+}
+
+priv fn keep_stream(mut m: Merger, src: Source, num: u32, key: ContentKey, head: std.bytes.Bytes, body: [u8]) -> u32 {
+    let early = open_number(src, num)
+    let n = if early != 0 { early } else { m.reserve() }
+    if early == 0 { m.known.insert(key, n) }
+    m.stats.streams_kept += 1
+    m.write_stream(n, head, body)
+    n
+}
+
+/// `kind` trennt gepackte von entpackten Inhalten, die Länge trennt Kopf und Daten.
+priv fn stream_key(kind: u8, head: std.bytes.Bytes, body: [u8]) -> ContentKey {
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_byte(kind)
+    prefix.push_u64_le(head.len())
+    let h = std.hash.Blake3.new()
+    h.update(prefix.view_of())
+    h.update(head.view_of())
+    h.update(body)
+    content_key(h.finish())
+}
+
+priv fn content_key(hash: [u8; 32]) -> ContentKey {
+    ContentKey { words: (word_at(hash, 0), word_at(hash, 8), word_at(hash, 16), word_at(hash, 24)) }
+}
+
+priv fn word_at(hash: [u8], at: u64) -> u64 {
+    let word: u64 = 0
+    for b in hash[at..at + 8] { word = (word << 8) | b.to_u64() }
+    word
+}
+
+/// Merkt sich Inhalte, die ein reiner 1.4-Leser nicht kennt.
+priv fn note_features(mut m: Merger, head: std.bytes.Bytes) {
+    let h = head.view_of()
+    if contains(h, "/JPXDecode") || contains(h, "/BitsPerComponent 16") || contains(h, "/OC ") { m.modern = true }
+}
+
+priv fn contains(text: [u8], word: [u8]) -> bool {
+    if text.len() < word.len() { return false }
+    for i in 0..=text.len() - word.len() {
+        if std.bytes.eq(text[i..i + word.len()], word) { return true }
+    }
+    false
+}
+
+/// Raster eines Bilds, falls Maße und Datenmenge zusammenpassen.
+priv fn raster_of(data: [u8], mut src: Source, dict: pdf.ObjId, size: u64) -> Option<Raster> fails { pdf.Error } {
+    let .Some(kind) = entry(data, mut src, dict, "Subtype")? else { return .None }
+    if !pdf.obj_is_name(data, src.doc.arena, src.doc.objstm_pool.view_of(), kind, "Image") { return .None }
+    let .Some(width) = entry_u64(data, mut src, dict, "Width")? else { return .None }
+    let .Some(height) = entry_u64(data, mut src, dict, "Height")? else { return .None }
+    let bits = entry_u64(data, mut src, dict, "BitsPerComponent")? ?? 1
+    if width > 100_000 || height > 100_000 || (bits != 8 && bits != 1) { return .None }
+    for colors in 1u64..=4 {
+        let r = Raster { colors, bits, columns: width }
+        if r.row_bytes() * height == size { return .Some(r) }
+    }
+    .None
+}
+
+priv fn Merger.reserve(mut m: Merger) -> u32 {
+    let n = m.places.len().to_u32()
+    m.places.push(.Unset)
+    n
+}
+
+priv fn Merger.node_for(mut m: Merger, page: u32) -> u32 {
+    if m.nodes.len() == 0 || m.nodes[m.nodes.len() - 1].kids.len() >= NODE_PAGES {
+        let num = m.reserve()
+        m.nodes.push(PageNode { num, kids: [] })
+    }
+    let last = m.nodes.len() - 1
+    m.nodes[last].kids.push(page)
+    m.nodes[last].num
+}
+
+priv fn Merger.mark(mut m: Merger, num: u32) {
+    m.places[num.to_u64()] = .At(m.drained + m.out.len())
+}
+
+/// Schreibt ein Objekt ohne Datenteil, je nach Aufbau sofort oder in den nächsten Objektstrom.
+priv fn Merger.write_object(mut m: Merger, num: u32, body: [u8]) {
+    if m.options.classic {
+        m.mark(num)
+        m.out.push_str("$num 0 obj\n")
+        m.out.push_bytes(body)
+        m.out.push_str("\nendobj\n")
+        return
+    }
+    m.pending.index.push_str("$num ${m.pending.body.len()} ")
+    m.pending.body.push_bytes(body)
+    m.pending.body.push_byte('\n')
+    m.pending.nums.push(num)
+    if m.pending.nums.len() >= STREAM_OBJECTS { m.flush_pending() }
+}
+
+priv fn Merger.write_stream(mut m: Merger, num: u32, head: std.bytes.Bytes, body: [u8]) {
+    m.mark(num)
+    m.out.push_str("$num 0 obj\n<<")
+    m.out.push_bytes(head.view_of())
+    m.out.push_str("/Length ${body.len()}>>stream\n")
+    m.out.push_bytes(body)
+    m.out.push_str("\nendstream\nendobj\n")
+}
+
+priv fn Merger.flush_pending(mut m: Merger) {
+    if m.pending.nums.len() == 0 { return }
+    let stream = m.reserve()
+    let done = std.mem.replace(mut m.pending, Pending { nums: [], index: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() })
+    for i in 0..done.nums.len() {
+        m.places[done.nums[i].to_u64()] = .InStream { stream, index: i.to_u32() }
+    }
+    let first = done.index.len()
+    done.index.push_bytes(done.body.view_of())
+    let head = std.bytes.Bytes.new()
+    head.push_str("/Type/ObjStm/N ${done.nums.len()}/First $first/Filter/FlateDecode")
+    m.write_stream(stream, head, std.compress.deflate.deflate_zlib_level(done.index, 9))
+}
+
+priv fn write_table(mut m: Merger, trailer: std.bytes.Bytes) fails { pdf.Error } {
+    let at = m.drained + m.out.len()
+    m.out.push_str("xref\n0 ${m.places.len()}\n0000000000 65535 f \n")
+    for i in 1..m.places.len() {
+        let .At(offset) = m.places[i] else { fail .ObjectNotFound { obj_num: i } }
+        if offset > 9_999_999_999 { fail .LimitExceeded { what: "Dateigröße ohne Objektströme" } }
+        let digits = "$offset"
+        for _ in digits.len()..10 { m.out.push_byte('0') }
+        m.out.push_str(digits)
+        m.out.push_str(" 00000 n \n")
+    }
+    m.out.push_str("trailer\n<</Size ${m.places.len()}")
+    m.out.push_bytes(trailer.view_of())
+    m.out.push_str(">>\nstartxref\n$at\n%%EOF\n")
+}
+
+priv fn write_xref_stream(mut m: Merger, trailer: std.bytes.Bytes) {
+    let num = m.reserve()
+    let at = m.drained + m.out.len()
+    m.mark(num)
+    // Breite der zweiten Spalte: genug für den größten Versatz und die größte Objektnummer.
+    let wide: u64 = 1
+    let largest = std.num.max(at, m.places.len())
+    while wide < 8 && (largest >> (wide * 8)) != 0 { wide += 1 }
+    let table: Vec<u8> = []
+    for p in m.places {
+        let (kind, second, third) = match p {
+            .Unset => (0u8, 0u64, 0u32),
+            .At(offset) => (1u8, offset, 0u32),
+            .InStream { stream, index } => (2u8, stream.to_u64(), index),
+        }
+        table.push(kind)
+        for i in 0..wide { table.push(((second >> ((wide - 1 - i) * 8)) & 0xff).to_u8()) }
+        table.push(third.to_u8())
+    }
+    let columns = wide + 2
+    let packed = std.compress.deflate.deflate_zlib_level(filter(table, Raster { colors: 1, bits: 8, columns }, 2), 9)
+    let head = std.bytes.Bytes.new()
+    head.push_str("/Type/XRef/Size ${m.places.len()}/W[1 $wide 1]")
+    head.push_bytes(trailer.view_of())
+    head.push_str("/Filter/FlateDecode/DecodeParms<</Predictor 12/Columns $columns>>")
+    m.write_stream(num, head, packed)
+    m.out.push_str("startxref\n$at\n%%EOF\n")
+}
+
+priv fn separate(mut out: std.bytes.Bytes) {
+    if out.len() > 0 && is_regular(out.byte(out.len() - 1)) { out.push_byte(' ') }
+}
+
+priv fn put_word(mut out: std.bytes.Bytes, word: str) {
+    separate(mut out)
+    out.push_str(word)
+}
+
+priv fn put_num_ref(mut out: std.bytes.Bytes, num: u32) { put_word(mut out, "$num 0 R") }
+
+priv fn put_refs(mut out: std.bytes.Bytes, nums: [u32]) {
+    for n in nums { put_num_ref(mut out, n) }
+}
+
+priv fn put_name(mut out: std.bytes.Bytes, name: [u8]) {
+    out.push_byte('/')
+    for b in name {
+        if b > ' ' && b < 127 && b != '#' && is_regular(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('#')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    // Ein Wort direkt hinter dem leeren Namen würde sonst zu seinem Teil.
+    if name.is_empty() { out.push_byte(' ') }
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('(')
+    for b in text {
+        if b == '\r' {
+            out.push_str("\\r")
+        } else {
+            if b == '(' || b == ')' || b == '\\' { out.push_byte('\\') }
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(')')
+}
+
+/// Zeichen, die in PDF ein Wort fortsetzen, also weder Leerraum noch Trennzeichen sind.
+priv fn is_regular(b: u8) -> bool {
+    match b {
+        0 | 9 | 10 | 12 | 13 | 32 => false,
+        '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}' | '/' | '%' => false,
+        _ => true,
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "pdfmerge"
+    version: "0.1.0"
+    entry: "pdfmerge.main"
+    deps: [Dep { name: "pdf", source: .Blood }]
+}
