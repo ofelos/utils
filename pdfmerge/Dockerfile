@@ -1,6 +1,6 @@
 # Die glibc der Build-Umgebung ist die älteste, mit der das Programm läuft. Deshalb
 # Debian bookworm und nicht das neuere System des CI-Runners.
-FROM rust:1.99-bookworm AS build
+FROM rust:1.100-bookworm AS build
 
 RUN rustup component add clippy rustfmt
 
