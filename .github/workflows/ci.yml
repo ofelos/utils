@@ -20,7 +20,7 @@ jobs:
       matrix:
         tool: [pdfmerge]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Tests laufen im Dockerfile, ein Fehlschlag bricht den Build ab.
       - run: docker build --platform linux/amd64 ${{ matrix.tool }}
