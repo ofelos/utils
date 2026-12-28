@@ -1,0 +1,23 @@
+[package]
+name = "pdfmerge"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Fügt viele ähnliche PDFs verlustfrei zu einer kleinen Datei zusammen"
+repository = "https://github.com/ofelos/utils"
+publish = false
+
+[dependencies]
+blake3 = "1.8"
+flate2 = "1.1"
+libdeflater = "1.25"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+codegen-units = 1
+# Ein Rechenfehler an einer kaputten Datei soll abbrechen und nicht still weiterlaufen.
+overflow-checks = true
+strip = true

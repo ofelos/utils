@@ -20,7 +20,7 @@ for f in a.pdf b.pdf; do wc -c < "$f" | tr -d ' '; cat "$f"; done | { cat; echo 
 
 - Jeder Inhalt (Bild, Schrift, Formular, Seiteninhalt) steht genau einmal im Ergebnis, erkannt am Blake3-Wert, auch über Dateigrenzen und verschiedene Kodierungen hinweg.
 - Seiten werden nicht neu gerendert. Text, Vektoren, CMYK- und Sonderfarben, Bildauflösung und JPEG-Daten bleiben unverändert.
-- Unkomprimierte und Flate-komprimierte Daten werden dichter gepackt und vor dem Schreiben gegengeprüft.
+- Unkomprimierte und Flate-komprimierte Daten werden dichter gepackt und vor dem Schreiben mit einer zweiten Bibliothek gegengeprüft.
 - Die Zieldatei entsteht erst, wenn alles gelungen ist. Bei Fehlern bleibt eine vorhandene Datei unberührt.
 
 ## Grenzen
@@ -31,8 +31,20 @@ for f in a.pdf b.pdf; do wc -c < "$f" | tr -d ' '; cat "$f"; done | { cat; echo 
 
 ## Entwickeln
 
-Braucht Blood 0.0.25.
+Braucht Rust ab 1.88 und einen C-Compiler für libdeflate.
 
 ```bash
-blood test && blood lint && blood build
+cargo test && cargo clippy --all-targets && cargo build --release
 ```
+
+| Datei | Aufgabe |
+|---|---|
+| `src/main.rs` | Ablauf, Meldungen und Exitcodes |
+| `src/args.rs` | Aufrufparameter |
+| `src/framed.rs` | Dateien über die Standardeingabe |
+| `src/pdf/` | PDF lesen: Querverweise, Objekte, Seitenbaum, Filter |
+| `src/merge.rs` | Zusammenfügen und doppelte Inhalte erkennen |
+| `src/pack.rs` | Dichter packen, mit Gegenprobe |
+| `src/output.rs` | Zieldatei erst nach Erfolg ersetzen |
+
+Der Leser ist absichtlich streng: Was nicht zum PDF-Format passt, führt zu einem Fehler und wird nicht erraten. Ein Test beschädigt Dateien zufällig und prüft, dass das Programm dabei nie abstürzt.
